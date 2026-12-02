@@ -73,10 +73,14 @@ choices. Use f64 to retain sub-f32 detail.
 
 ## Filter design
 
-A modal IIR core works with a compact FIR prefix and a finite tail/phase correction.
-Every accepted ratio uses the same normalized model. The correction is asymmetric;
-the complete converter is neither purely IIR nor an ideal zero-phase filter.
+A modal IIR core works with a compact FIR prefix and a symmetric edge correction.
+Every accepted ratio uses the same normalized modal model. Downsampling blends
+two monotone transition curves near the output Nyquist frequency. Upsampling
+uses a symmetric Kaiser-windowed sinc transition to preserve the top of the
+input band and suppress its image.
 See the [design overview](docs/design.md).
+
+Measurements are available for [44.1 → 48 kHz](https://src.hydrogenaudio.org/compareresults_up?id1=d6c8a0b9-283a-4508-b559-2513ad87f7e9&id2=0) and [96 → 44.1 kHz](https://src.hydrogenaudio.org/compareresults?id1=137580bd-a826-46a3-b321-97e32f8ccf7a&id2=0).
 
 ## Build and check
 

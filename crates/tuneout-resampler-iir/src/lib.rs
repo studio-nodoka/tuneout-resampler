@@ -2,8 +2,8 @@
 //!
 //! [`InfiniteResampler`] partitions one normalized modal kernel into a
 //! compact polyphase FIR prefix and a material demodulated IIR tail processed
-//! at a lower internal rate. A finite asymmetric correction shapes its magnitude
-//! and phase response. It is a mixed FIR/IIR architecture.
+//! at a lower internal rate. A symmetric finite correction attenuates images
+//! when upsampling and aliases when downsampling. It is a mixed FIR/IIR architecture.
 //! Ordinary SIMD dots and compensated modal
 //! sums share the same normalized model at every supported rational ratio.
 //! Cached phase tiles consume future PCM already admitted by the IIR guard;

@@ -15,8 +15,8 @@ Both engines share release version **1.0.0** and are versioned together.
 
 Both are buffered converters with f64/f32 interfaces, independent channels,
 integer rational timing, reusable f64 output buffers, reset and final flush.
-Infinite is a mixed FIR/IIR design with an asymmetric phase correction. Neither
-engine adapts to drifting hardware clocks.
+Infinite uses separate symmetric FIR edge corrections for upsampling and
+downsampling. Both engines use fixed sample rates.
 
 The previous names remain compatible: `tuneout_resampler::Resampler` aliases
 `FiniteResampler`, and `tuneout_resampler_iir::BufferedResampler` aliases

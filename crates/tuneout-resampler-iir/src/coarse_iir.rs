@@ -106,7 +106,12 @@ fn wc(v: C) -> WC {
     }
 }
 impl CoarseIir {
-    pub fn new(step: W) -> Self {
+    #[cfg(test)]
+    fn new(step: W) -> Self {
+        Self::with_edge(step, crate::joint_edge::Edge::Upsample)
+    }
+
+    fn with_edge(step: W, edge: crate::joint_edge::Edge) -> Self {
         let d = step.value();
         let start = (prefix::B / d).ceil() as usize;
         let pi = W::from(std::f64::consts::PI) + W::from(1.2246467991473532e-16);
@@ -338,7 +343,7 @@ impl CoarseIir {
             );
         }
         crate::cosine_shape::apply(&mut fir_wide, &infinite_impulse, max_lag, shape_end, step);
-        crate::joint_edge::apply(&mut fir_wide, max_lag, shape_end, step);
+        crate::joint_edge::apply(&mut fir_wide, max_lag, shape_end, step, edge);
         let fir: Vec<_> = fir_wide.iter().map(|z| z.value()).collect();
         #[cfg(test)]
         let quantization_bound = quantization_bound + coefficient_rounding_bound(&fir_wide);
@@ -412,8 +417,8 @@ impl CoarseIir {
     }
     /// Full finite FIR coefficients are retained; this argument is accepted
     /// for wrapper compatibility and does not prune the operator.
-    pub fn with_pruning_budget(step: W, _budget: f64) -> Self {
-        Self::new(step)
+    pub fn with_pruning_budget(step: W, edge: crate::joint_edge::Edge, _budget: f64) -> Self {
+        Self::with_edge(step, edge)
     }
     pub fn infinite_mode_count(&self) -> usize {
         self.modes.len()

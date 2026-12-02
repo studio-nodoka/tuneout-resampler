@@ -1,15 +1,27 @@
 # Infinite filter design
 
 Infinite combines a compact polyphase FIR prefix, a modal IIR core at a lower
-internal rate, and a finite tail/phase correction. All accepted ratios use one
-normalized model. The finite correction is asymmetric, so the complete response
-is a mixed FIR/IIR design with phase advance rather than an ideal zero-phase filter.
+internal rate, and a symmetric edge correction. All accepted ratios use one
+normalized modal model.
+
+Both edge corrections use the lower sample rate as their time unit. The
+downsampling magnitude is an equal blend of two beta transitions. The
+lower-order transition changes the curvature of the roll-off. Both components are
+monotone and preserve passband phase.
+
+The upsampling edge combines a Kaiser-windowed sinc with a soft beta shoulder.
+It joins smoothly to unity in the passband and zero in the stopband. Its
+symmetric impulse uses one envelope for both sides, as in the downsampler.
+The generator subtracts the windowed modal response in each direction and
+fits the difference on a 13,230-sample half-support.
+The build uses the checked-in coefficients. Regenerate them with Python, NumPy
+and SciPy using `tools/generate_edge_coefficients.py`.
 
 ## Response and timing
 
 An integer rational clock fixes output positions. Finite contributions use FFT
 convolution; recursive states handle the modal tail. The public
-`frequency_response()` describes the analytic parent before the finite phase
+`frequency_response()` describes the analytic parent before the finite edge
 correction. Measure converted PCM to inspect the complete response.
 `prototype()` exposes a legacy diagnostic, not the complete buffered converter.
 

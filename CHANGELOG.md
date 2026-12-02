@@ -2,8 +2,9 @@
 
 ## Unreleased
 
+- Select a symmetric edge filter for Infinite based on the conversion direction.
 - Place Finite and Infinite in sibling crates under a virtual Cargo workspace.
-  Package names, Rust APIs, shared version 1.0.0 and converter output are unchanged.
+  Both crates retain their package names, public Rust APIs and shared version 1.0.0.
 
 ## 1.0.0 — 2026-10-20
 

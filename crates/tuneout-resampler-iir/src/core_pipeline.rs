@@ -283,7 +283,11 @@ impl CorePipeline {
             .sum::<f64>()
             * (1. + 1e-12);
         let budget = 1e-23 / (8. * analysis_l1);
-        let coarse = coarse_iir::CoarseIir::with_pruning_budget(step, budget);
+        let coarse = coarse_iir::CoarseIir::with_pruning_budget(
+            step,
+            crate::joint_edge::Edge::for_rates(input, output),
+            budget,
+        );
         let denominator = u64::from(output) * r as u64;
         let period = denominator / gcd(u64::from(input), denominator);
         let mut synthesis = Vec::new();

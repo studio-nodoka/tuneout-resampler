@@ -372,7 +372,7 @@ impl InfiniteResampler {
         self.core.prototype()
     }
 
-    /// Analytic parent response before the finite phase correction. This is
+    /// Analytic parent response before the finite edge correction. This is
     /// not the complete converter's magnitude or phase response.
     /// Also excludes sampled images, recurrence rounding and finite guards.
     pub fn frequency_response(&self, nu: f64) -> (f64, f64) {

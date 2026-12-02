@@ -178,15 +178,19 @@ impl CoarseIir {
             coefficients[lag] =
                 coefficients[lag] + whole[lag].scale(crate::cosine_shape::factor(t) - W::from(1.));
         }
-        // The finite phase correction has independent past/future envelopes.
+        // The finite edge correction uses conjugate past/future envelopes.
         // Include it in this direct convolution oracle without using the FFT
         // setup or its Clenshaw polynomial evaluator. Count its center once.
         let past: Vec<_> = coefficients
             .iter()
             .enumerate()
             .map(|(lag, &c)| {
-                c + crate::joint_edge::oracle_envelope((step * W::from(lag as f64)).value(), false)
-                    .scale(step)
+                c + crate::joint_edge::oracle_envelope(
+                    (step * W::from(lag as f64)).value(),
+                    crate::joint_edge::Edge::Upsample,
+                    false,
+                )
+                .scale(step)
             })
             .collect();
         let future: Vec<_> = coefficients
@@ -198,6 +202,7 @@ impl CoarseIir {
                 } else {
                     c + crate::joint_edge::oracle_envelope(
                         (step * W::from(lag as f64)).value(),
+                        crate::joint_edge::Edge::Upsample,
                         true,
                     )
                     .conj()
