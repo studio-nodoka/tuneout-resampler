@@ -4,7 +4,8 @@ fn bits(x: &[f64]) -> Vec<u64> {
     x.iter().map(|v| v.to_bits()).collect()
 }
 fn force_bulk(r: &mut InfiniteResampler) {
-    r.mirrored_windows = false;
+    r.samples
+        .reserve_exact((r.end + r.lookahead + 2 * BLOCK) * r.channels);
     r.window_head = 0;
     if !r.rolling_windows.is_empty() {
         r.window = std::mem::take(&mut r.rolling_windows[0].samples);
@@ -22,6 +23,7 @@ fn rolling_cache_matches_bulk_with_wrapped_three_and_eight_channels() {
             assert_eq!(actual.rolling_windows.len(), channels);
             force_bulk(&mut reference);
             let capacity = actual.samples.capacity();
+            let sliding = actual.rolling_windows[0].samples.capacity() > 2 * actual.end + BLOCK;
             let frames = (capacity / channels * 3 + BLOCK + 137) / BLOCK * BLOCK + 137;
             let input: Vec<_> = (0..frames * channels)
                 .map(|i| {
@@ -39,7 +41,7 @@ fn rolling_cache_matches_bulk_with_wrapped_three_and_eight_channels() {
             let mut wrapped = 0;
             let mut unaligned = 0;
             let mut emitted = 0;
-            let mut mirrored_wraps = 0;
+            let mut compactions = 0;
             let mut heads = vec![0; channels];
             let chunks = [733, 4096, 17, 5003, 255, 1024];
             while position < frames {
@@ -61,15 +63,14 @@ fn rolling_cache_matches_bulk_with_wrapped_three_and_eight_channels() {
                         unaligned += 1;
                     }
                 }
-                if actual.mirrored_windows {
+                if sliding {
                     for (ch, cache) in actual.rolling_windows.iter().enumerate() {
                         if cache.head < heads[ch] {
-                            mirrored_wraps += 1;
+                            compactions += 1;
                         }
                         heads[ch] = cache.head;
                         if cache.origin.is_some() {
-                            let half = cache.samples.len() / 2;
-                            assert_eq!(bits(&cache.samples[..half]), bits(&cache.samples[half..]));
+                            assert_eq!(cache.samples.len() - cache.head, 2 * actual.end + BLOCK);
                         }
                     }
                 }
@@ -86,8 +87,8 @@ fn rolling_cache_matches_bulk_with_wrapped_three_and_eight_channels() {
             );
             assert!(wrapped > 0, "the actual retained ring never wrapped");
             assert!(actual.rolling_reuses > 0);
-            if actual.mirrored_windows {
-                assert!(mirrored_wraps > 0, "physical mirrored rings never wrapped");
+            if sliding {
+                assert!(compactions > 0, "sliding windows never compacted");
             }
             assert!(actual.rolling_rebuilds >= channels);
             assert!(
@@ -130,7 +131,9 @@ fn rolling_cache_budget_falls_back_without_new_constructor_rejection() {
     assert_eq!(r.window.capacity(), 0);
     let mut bulk = InfiniteResampler::with_startup(96000, 44100, 3, Startup::Zero).unwrap();
     force_bulk(&mut bulk);
-    let extra = r.filter_info().working_buffer_bytes - bulk.filter_info().working_buffer_bytes;
+    let extra = r.filter_info().working_buffer_bytes + bulk.samples.capacity() * 8
+        - bulk.filter_info().working_buffer_bytes
+        - r.samples.capacity() * 8;
     assert_eq!(
         extra,
         (cached - bulk.window.capacity()) * 8

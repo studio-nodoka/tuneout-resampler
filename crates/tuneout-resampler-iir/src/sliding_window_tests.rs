@@ -3,15 +3,17 @@ fn bits(x: &[f64]) -> Vec<u64> {
     x.iter().map(|v| v.to_bits()).collect()
 }
 #[test]
-fn mirrored_stereo_integer_and_mono_windows_match_original_rolling_bits() {
+fn sliding_stereo_integer_and_mono_windows_match_original_rolling_bits() {
     for (from, to, channels) in [(96000, 44100, 2), (48000, 96000, 2), (44100, 48000, 1)] {
         for startup in [Startup::Zero, Startup::Predict] {
             let mut actual = InfiniteResampler::with_startup(from, to, channels, startup).unwrap();
             let mut reference =
                 InfiniteResampler::with_startup(from, to, channels, startup).unwrap();
-            assert!(actual.mirrored_windows);
-            reference.mirrored_windows = false;
             let length = 2 * actual.end + BLOCK;
+            assert!(actual.rolling_windows[0].samples.capacity() > length);
+            for cache in &mut reference.rolling_windows {
+                cache.samples = Vec::with_capacity(length);
+            }
             let frames = length * 3 + actual.lookahead + BLOCK + 137;
             let input: Vec<_> = (0..frames * channels)
                 .map(|i| {
@@ -73,16 +75,19 @@ fn mirrored_stereo_integer_and_mono_windows_match_original_rolling_bits() {
                         .unwrap()
                 )
             );
-            println!("{from}->{to} {channels}ch {startup:?}: {wraps}mirrorwraps,{frames}frames;exactoriginalrollingPCM");
+            println!("{from}->{to} {channels}ch {startup:?}: {wraps}compactions,{frames}frames;exactoriginalrollingPCM");
         }
     }
 }
 #[test]
-fn mirrored_memory_budget_retains_single_rolling_and_bulk_fallbacks() {
+fn sliding_memory_budget_retains_single_rolling_and_bulk_fallbacks() {
     // These ratios and channel counts exercise geometry, not a rate classifier.
-    let single = InfiniteResampler::with_startup(96000, 44100, 64, Startup::Zero).unwrap();
-    assert!(!single.mirrored_windows);
-    assert_eq!(single.rolling_windows.len(), 64);
+    let single = InfiniteResampler::with_startup(192000, 44100, 54, Startup::Zero).unwrap();
+    assert_eq!(
+        single.rolling_windows[0].samples.capacity(),
+        2 * single.end + BLOCK
+    );
+    assert_eq!(single.rolling_windows.len(), 54);
     assert!(
         single
             .rolling_windows
@@ -91,7 +96,12 @@ fn mirrored_memory_budget_retains_single_rolling_and_bulk_fallbacks() {
             .sum::<usize>()
             <= MAX_AUDIO_SAMPLES
     );
+    let limited = InfiniteResampler::with_startup(192000, 44100, 48, Startup::Zero).unwrap();
+    let full = 2 * limited.end + BLOCK;
+    let extra = limited.rolling_windows[0].samples.capacity() - full;
+    assert!(extra >= BLOCK && extra < full / 4);
+    assert!(extra.is_multiple_of(BLOCK));
+    assert!((full + extra) * limited.channels <= MAX_AUDIO_SAMPLES);
     let bulk = InfiniteResampler::with_startup(384000, 8000, 8, Startup::Zero).unwrap();
     assert!(bulk.rolling_windows.is_empty());
-    assert!(!bulk.mirrored_windows);
 }

@@ -32,7 +32,7 @@ pub(crate) fn run(
             && std::is_x86_feature_detected!("avx")
             && std::is_x86_feature_detected!("fma")
         {
-            return unsafe { x86::avx(x, offsets, c) };
+            return unsafe { x86::shared_avx(x, offsets, c) };
         }
         if periods == 2 && std::is_x86_feature_detected!("sse2") {
             return unsafe { x86::sse2(x, offsets, c) };
@@ -99,16 +99,67 @@ mod x86 {
             }
         };
     }
-    pair!(
-        avx,
-        "avx,fma",
-        4,
-        _mm256_setzero_pd,
-        _mm256_loadu_pd,
-        _mm256_set1_pd,
-        _mm256_fmadd_pd,
-        _mm256_storeu_pd
-    );
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn load_stereo_row256(x: *const f64) -> [__m256d; 2] {
+        unsafe { std::array::from_fn(|i| _mm256_loadu_pd(x.add(4 * i))) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx,fma")]
+    fn add_stereo_row256(sums: &mut [__m256d; 2], row: [__m256d; 2], weight: f64) {
+        let weight = _mm256_set1_pd(weight);
+        for (sum, value) in sums.iter_mut().zip(row) {
+            *sum = _mm256_fmadd_pd(value, weight, *sum);
+        }
+    }
+
+    #[target_feature(enable = "avx,fma")]
+    pub(super) unsafe fn shared_avx(
+        x: &[f64],
+        offsets: [usize; 4],
+        c: [&[f64]; 4],
+    ) -> [[f64; 32]; 4] {
+        unsafe {
+            // Visit each phase's taps in their original order. The central
+            // interval of four neighbouring phases shares the same input rows.
+            let taps = c[0].len();
+            let common_start = offsets.into_iter().max().unwrap();
+            let common_end = offsets.into_iter().min().unwrap() + taps;
+            let shared = common_end.saturating_sub(common_start);
+            let leading = offsets.map(|offset| (common_start - offset).min(taps));
+            let mut sums = [[_mm256_setzero_pd(); 2]; 4];
+
+            for phase in 0..4 {
+                for tap in 0..leading[phase] {
+                    let row = load_stereo_row256(x.as_ptr().add(8 * (offsets[phase] + tap)));
+                    add_stereo_row256(&mut sums[phase], row, *c[phase].get_unchecked(tap));
+                }
+            }
+            for i in 0..shared {
+                let row = load_stereo_row256(x.as_ptr().add(8 * (common_start + i)));
+                for phase in 0..4 {
+                    add_stereo_row256(
+                        &mut sums[phase],
+                        row,
+                        *c[phase].get_unchecked(leading[phase] + i),
+                    );
+                }
+            }
+            for phase in 0..4 {
+                for tap in leading[phase] + shared..taps {
+                    let row = load_stereo_row256(x.as_ptr().add(8 * (offsets[phase] + tap)));
+                    add_stereo_row256(&mut sums[phase], row, *c[phase].get_unchecked(tap));
+                }
+            }
+            let mut out = [[0.; 32]; 4];
+            for (dst, [low, high]) in out.iter_mut().zip(sums) {
+                _mm256_storeu_pd(dst.as_mut_ptr(), low);
+                _mm256_storeu_pd(dst.as_mut_ptr().add(4), high);
+            }
+            out
+        }
+    }
     pair!(
         sse2,
         "sse2",
@@ -167,6 +218,21 @@ mod x86 {
             out
         }
     }
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn load_stereo_row(x: *const f64) -> [__m512d; 4] {
+        unsafe { std::array::from_fn(|i| _mm512_loadu_pd(x.add(8 * i))) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,fma")]
+    fn add_stereo_row(sums: &mut [__m512d; 4], row: [__m512d; 4], weight: f64) {
+        let weight = _mm512_set1_pd(weight);
+        for (sum, value) in sums.iter_mut().zip(row) {
+            *sum = _mm512_fmadd_pd(value, weight, *sum);
+        }
+    }
+
     #[target_feature(enable = "avx512f,fma")]
     pub(super) unsafe fn avx512_into(
         x: &[f64],
@@ -177,33 +243,36 @@ mod x86 {
         first: usize,
     ) {
         unsafe {
-            let x0 = x.as_ptr().add(offsets[0] * 32);
-            let x1 = x.as_ptr().add(offsets[1] * 32);
-            let x2 = x.as_ptr().add(offsets[2] * 32);
-            let x3 = x.as_ptr().add(offsets[3] * 32);
-            let c0 = c[0].as_ptr();
-            let c1 = c[1].as_ptr();
-            let c2 = c[2].as_ptr();
-            let c3 = c[3].as_ptr();
-            let zero = _mm512_setzero_pd();
-            let (mut a0, mut a1, mut a2, mut a3) = (zero, zero, zero, zero);
-            let (mut b0, mut b1, mut b2, mut b3) = (zero, zero, zero, zero);
-            let (mut d0, mut d1, mut d2, mut d3) = (zero, zero, zero, zero);
-            let (mut e0, mut e1, mut e2, mut e3) = (zero, zero, zero, zero);
-            macro_rules! phase {
-                ($a:ident,$b:ident,$d:ident,$e:ident,$x:ident,$c:ident,$tap:expr) => {{
-                    let w = _mm512_set1_pd(*$c.add($tap));
-                    $a = _mm512_fmadd_pd(_mm512_loadu_pd($x.add($tap * 32)), w, $a);
-                    $b = _mm512_fmadd_pd(_mm512_loadu_pd($x.add($tap * 32 + 8)), w, $b);
-                    $d = _mm512_fmadd_pd(_mm512_loadu_pd($x.add($tap * 32 + 16)), w, $d);
-                    $e = _mm512_fmadd_pd(_mm512_loadu_pd($x.add($tap * 32 + 24)), w, $e);
-                }};
+            // Visit each phase's taps in their original order. The central
+            // interval of four neighbouring phases shares the same input rows.
+            let taps = c[0].len();
+            let common_start = offsets.into_iter().max().unwrap();
+            let common_end = offsets.into_iter().min().unwrap() + taps;
+            let shared = common_end.saturating_sub(common_start);
+            let leading = offsets.map(|offset| (common_start - offset).min(taps));
+            let mut sums = [[_mm512_setzero_pd(); 4]; 4];
+
+            for phase in 0..4 {
+                for tap in 0..leading[phase] {
+                    let row = load_stereo_row(x.as_ptr().add(32 * (offsets[phase] + tap)));
+                    add_stereo_row(&mut sums[phase], row, *c[phase].get_unchecked(tap));
+                }
             }
-            for tap in 0..c[0].len() {
-                phase!(a0, b0, d0, e0, x0, c0, tap);
-                phase!(a1, b1, d1, e1, x1, c1, tap);
-                phase!(a2, b2, d2, e2, x2, c2, tap);
-                phase!(a3, b3, d3, e3, x3, c3, tap);
+            for i in 0..shared {
+                let row = load_stereo_row(x.as_ptr().add(32 * (common_start + i)));
+                for phase in 0..4 {
+                    add_stereo_row(
+                        &mut sums[phase],
+                        row,
+                        *c[phase].get_unchecked(leading[phase] + i),
+                    );
+                }
+            }
+            for phase in 0..4 {
+                for tap in leading[phase] + shared..taps {
+                    let row = load_stereo_row(x.as_ptr().add(32 * (offsets[phase] + tap)));
+                    add_stereo_row(&mut sums[phase], row, *c[phase].get_unchecked(tap));
+                }
             }
             // Each four-phase by two-period block is transposed in256-bit
             // registers. Every store is four adjacent phases in one channel.
@@ -229,7 +298,7 @@ mod x86 {
                 }};
             }
             macro_rules! group_store {
-                ($a:ident,$b:ident,$c:ident,$d:ident,$period:expr) => {{
+                ($a:expr,$b:expr,$c:expr,$d:expr,$period:expr) => {{
                     pair_store!(
                         _mm512_castpd512_pd256($a),
                         _mm512_castpd512_pd256($b),
@@ -246,10 +315,17 @@ mod x86 {
                     );
                 }};
             }
-            group_store!(a0, a1, a2, a3, 0);
-            group_store!(b0, b1, b2, b3, 4);
-            group_store!(d0, d1, d2, d3, 8);
-            group_store!(e0, e1, e2, e3, 12);
+            #[allow(clippy::needless_range_loop)]
+            // Each column spans four independent SIMD accumulators.
+            for column in 0..4 {
+                group_store!(
+                    sums[0][column],
+                    sums[1][column],
+                    sums[2][column],
+                    sums[3][column],
+                    4 * column
+                );
+            }
         }
     }
 }
@@ -469,47 +545,77 @@ pub(crate) fn run_into(
 #[cfg(test)]
 mod direct_store_tests {
     use super::*;
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn four_period_avx_preserves_scalar_fma_order_for_every_lane() {
+        if !std::is_x86_feature_detected!("avx") || !std::is_x86_feature_detected!("fma") {
+            return;
+        }
+        for taps in [0, 1, 2, 3, 8, 33, 127, 321, 1397] {
+            let x: Vec<_> = (0..(taps + 17) * 8)
+                .map(|i| ((i * 83 % 311) as f64 - 150.) / 167.)
+                .collect();
+            let rows: [Vec<f64>; 4] = std::array::from_fn(|phase| {
+                (0..taps)
+                    .map(|i| ((i * 127 + phase * 31) % 431) as f64 / 223. - 1.)
+                    .collect()
+            });
+            for offsets in [[0, 2, 5, 17], [17, 3, 9, 1], [3; 4]] {
+                let actual = run(4, &x, offsets, rows.each_ref().map(Vec::as_slice));
+                for phase in 0..4 {
+                    for lane in 0..8 {
+                        let expected = rows[phase].iter().enumerate().fold(0., |sum, (tap, &w)| {
+                            x[(offsets[phase] + tap) * 8 + lane].mul_add(w, sum)
+                        });
+                        assert_eq!(actual[phase][lane].to_bits(), expected.to_bits());
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn direct_phase_cache_stores_preserve_every_native_fma_bit_and_sentinels() {
         for periods in [1, 2, 4, 8, 16] {
             for taps in [0, 1, 2, 3, 7, 8, 9, 31, 32, 33, 127, 128, 129, 321, 1397] {
                 let lanes = periods * 2;
-                let offsets = [0, 1, 5, 9];
-                let x: Vec<_> = (0..(taps + 9) * lanes)
-                    .map(|j| ((j * 29 % 73) as f64 - 36.) / 79.)
-                    .collect();
-                let coefficients: [Vec<f64>; 4] = std::array::from_fn(|j| {
-                    (0..taps)
-                        .map(|i| ((i * 31 + j * 7) % 97) as f64 / 101. - 0.5)
-                        .collect()
-                });
-                let c = coefficients.each_ref().map(|r| &r[..]);
-                let expected = run(periods, &x, offsets, c);
-                let stride = 23;
-                for first in [0, 5, 19] {
-                    for count in [1, 2, 3, 4] {
-                        let mut left = vec![123.; periods * stride + 7];
-                        let mut right = left.clone();
-                        run_into(
-                            periods,
-                            &x,
-                            offsets,
-                            c,
-                            [&mut left, &mut right],
-                            stride,
-                            first,
-                            count,
-                        );
-                        for (ch, out) in [left, right].iter().enumerate() {
-                            for (i, &actual) in out.iter().enumerate() {
-                                let p = i / stride;
-                                let j = i % stride;
-                                let value = if p < periods && j >= first && j < first + count {
-                                    expected[j - first][p * 2 + ch]
-                                } else {
-                                    123.
-                                };
-                                assert_eq!(actual.to_bits(),value.to_bits(),"periods{periods},taps{taps},first{first},count{count},ch{ch},i{i}");
+                for offsets in [[0, 1, 5, 9], [9, 3, 5, 0], [5; 4]] {
+                    let x: Vec<_> = (0..(taps + 9) * lanes)
+                        .map(|j| ((j * 29 % 73) as f64 - 36.) / 79.)
+                        .collect();
+                    let coefficients: [Vec<f64>; 4] = std::array::from_fn(|j| {
+                        (0..taps)
+                            .map(|i| ((i * 31 + j * 7) % 97) as f64 / 101. - 0.5)
+                            .collect()
+                    });
+                    let c = coefficients.each_ref().map(|r| &r[..]);
+                    let expected = run(periods, &x, offsets, c);
+                    let stride = 23;
+                    for first in [0, 5, 19] {
+                        for count in [1, 2, 3, 4] {
+                            let mut left = vec![123.; periods * stride + 7];
+                            let mut right = left.clone();
+                            run_into(
+                                periods,
+                                &x,
+                                offsets,
+                                c,
+                                [&mut left, &mut right],
+                                stride,
+                                first,
+                                count,
+                            );
+                            for (ch, out) in [left, right].iter().enumerate() {
+                                for (i, &actual) in out.iter().enumerate() {
+                                    let p = i / stride;
+                                    let j = i % stride;
+                                    let value = if p < periods && j >= first && j < first + count {
+                                        expected[j - first][p * 2 + ch]
+                                    } else {
+                                        123.
+                                    };
+                                    assert_eq!(actual.to_bits(),value.to_bits(),"periods{periods},taps{taps},first{first},count{count},ch{ch},i{i}");
+                                }
                             }
                         }
                     }

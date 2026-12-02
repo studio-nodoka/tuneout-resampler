@@ -76,11 +76,11 @@ dependencies = [
 
 [[package]]
 name = "tuneout-resampler"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "tuneout-resampler-iir"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "rustfft",
  "tuneout-resampler",

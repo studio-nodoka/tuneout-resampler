@@ -1,6 +1,6 @@
 # Finite
 
-**1.0.0** · `tuneout-resampler` · Rust 1.89+
+**1.1.0** · `tuneout-resampler` · Rust 1.89+
 
 A polyphase FIR sample-rate converter for interleaved f64/f32 PCM, with independent
 channels and no runtime dependencies. [Apache 2.0](LICENSE); see [NOTICE](NOTICE).
@@ -9,7 +9,7 @@ channels and no runtime dependencies. [Apache 2.0](LICENSE); see [NOTICE](NOTICE
 
 ```toml
 [dependencies]
-tuneout-resampler = { git = "https://github.com/studio-nodoka/tuneout-resampler", tag = "v1.0.0" }
+tuneout-resampler = { git = "https://github.com/studio-nodoka/tuneout-resampler", tag = "v1.1.0" }
 ```
 
 ```rust

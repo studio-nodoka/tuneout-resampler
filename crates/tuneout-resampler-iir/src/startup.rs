@@ -102,44 +102,142 @@ fn initialize_inner(
 /// bounded even for a poor model or an extreme supported sample-rate ratio.
 pub(crate) fn extend(input: &[f64], channels: usize, frames: usize) -> Vec<f64> {
     let mut output = vec![0.0; frames * channels];
-    for channel in 0..channels {
-        let mut normalized: Vec<_> = input.chunks_exact(channels).map(|f| f[channel]).collect();
-        let peak = normalized.iter().map(|v| v.abs()).fold(0.0, f64::max);
-        if peak == 0.0 || !peak.is_finite() {
-            continue;
-        }
-        for value in &mut normalized {
-            *value /= peak;
-        }
-        let (a, stride) =
-            predictable_strided_model(&normalized).unwrap_or_else(|| (burg(&normalized), 1));
-        let order = (a.len() - 1) * stride;
-        let mut history: Vec<_> = normalized[normalized.len() - order..].to_vec();
-        let fallback = *normalized.last().unwrap();
-        let mut valid = true;
-        for frame in output.chunks_exact_mut(channels) {
-            let next = -a[1..]
-                .iter()
-                .zip(history.iter().rev().skip(stride - 1).step_by(stride))
-                .map(|(a, x)| a * x)
-                .sum::<f64>();
-            // This guards an extrapolation, not the user's original PCM.
-            // Reject the complete channel forecast if any part is unreliable.
-            valid = next.is_finite() && next.abs() <= 8.0 && (next * peak).is_finite();
-            if !valid {
-                break;
-            }
-            frame[channel] = next * peak;
-            history.rotate_left(1);
-            history[order - 1] = next;
-        }
-        if !valid {
-            for frame in output.chunks_exact_mut(channels) {
-                frame[channel] = fallback * peak;
-            }
+    if frames != 0 {
+        let mut predictor = EndpointPredictor::default();
+        for channel in 0..channels {
+            predictor.extend_channel(
+                input.chunks_exact(channels).map(|f| f[channel]),
+                &mut output[channel..],
+                channels,
+                false,
+            );
         }
     }
     output
+}
+
+#[derive(Default)]
+pub(crate) struct EndpointPredictor {
+    observed: Vec<f64>,
+    fit: FitScratch,
+}
+
+impl EndpointPredictor {
+    /// Write one channel into the caller's interleaved endpoint storage.
+    /// Negative-time forecasts receive and write their frames in reverse.
+    pub(crate) fn extend_channel(
+        &mut self,
+        input: impl Iterator<Item = f64>,
+        output: &mut [f64],
+        channels: usize,
+        reverse: bool,
+    ) {
+        self.observed.clear();
+        self.observed.extend(input);
+        let normalized = &mut self.observed;
+        let peak = normalized.iter().map(|v| v.abs()).fold(0.0, f64::max);
+        let samples = output.iter_mut().step_by(channels);
+        if peak == 0.0 || !peak.is_finite() {
+            samples.for_each(|value| *value = 0.);
+            return;
+        }
+        for value in normalized.iter_mut() {
+            *value /= peak;
+        }
+        let (a, stride) = predictable_strided_model(normalized, &mut self.fit)
+            .unwrap_or_else(|| (burg(normalized), 1));
+        let valid = if reverse {
+            forecast(normalized, &a[1..], stride, peak, samples.rev())
+        } else {
+            forecast(normalized, &a[1..], stride, peak, samples)
+        };
+        if !valid {
+            let fallback = normalized[normalized.len() - 1] * peak;
+            output
+                .iter_mut()
+                .step_by(channels)
+                .for_each(|value| *value = fallback);
+        }
+    }
+}
+
+fn forecast<'a>(
+    observed: &[f64],
+    coefficients: &[f64],
+    stride: usize,
+    peak: f64,
+    output: impl ExactSizeIterator<Item = &'a mut f64>,
+) -> bool {
+    match stride {
+        1 => forecast_at_stride::<1, _>(observed, coefficients, peak, output),
+        2 => forecast_at_stride::<2, _>(observed, coefficients, peak, output),
+        4 => forecast_at_stride::<4, _>(observed, coefficients, peak, output),
+        8 => forecast_at_stride::<8, _>(observed, coefficients, peak, output),
+        _ => unreachable!("unsupported endpoint model stride"),
+    }
+}
+
+fn forecast_at_stride<'a, const STRIDE: usize, I>(
+    observed: &[f64],
+    coefficients: &[f64],
+    peak: f64,
+    mut output: I,
+) -> bool
+where
+    I: ExactSizeIterator<Item = &'a mut f64>,
+{
+    // Keep each newly generated sample in chronological order. Moving only
+    // the usable history between groups avoids rotating it for each sample.
+    const GROUP: usize = 240;
+    let order = coefficients.len() * STRIDE;
+    let mut samples = [0.; ORDER * 8 + GROUP];
+    samples[..order].copy_from_slice(&observed[observed.len() - order..]);
+    while output.len() != 0 {
+        let count = output.len().min(GROUP);
+        // A strided model is a set of independent recurrence lanes. Multiply
+        // adjacent lanes together while accumulating coefficients in the same
+        // order as the scalar predictor. Rust's f64 Sum starts at -0.0.
+        for frame in (0..count).step_by(STRIDE) {
+            let mut sums = [-0.0; STRIDE];
+            for (coefficient, history) in coefficients
+                .iter()
+                .zip(samples[frame..frame + order].rchunks_exact(STRIDE))
+            {
+                for (sum, x) in sums.iter_mut().zip(history) {
+                    *sum += coefficient * x;
+                }
+            }
+            let lanes = STRIDE.min(count - frame);
+            for ((slot, &sum), dest) in samples[frame + order..][..lanes]
+                .iter_mut()
+                .zip(&sums)
+                .zip(output.by_ref())
+            {
+                let value = -sum;
+                let scaled = value * peak;
+                if !value.is_finite() || value.abs() > 8.0 || !scaled.is_finite() {
+                    return false;
+                }
+                *slot = value;
+                *dest = scaled;
+            }
+        }
+        // A repeated complete state has exactly the same subsequent samples.
+        // Compare representations so even alternating signs of zero survive.
+        if output.len() != 0
+            && samples[..order]
+                .iter()
+                .zip(&samples[count..count + order])
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        {
+            for (dest, prediction) in output.zip(samples[order..order + count].iter().cycle()) {
+                *dest = prediction * peak;
+            }
+            break;
+        }
+        samples.copy_within(count..count + order, 0);
+    }
+    true
 }
 
 fn burg(x: &[f64]) -> Vec<f64> {
@@ -184,11 +282,17 @@ fn burg(x: &[f64]) -> Vec<f64> {
 // when the relative one-step residual is below 1e-20 and a Schur test confirms
 // stability; ordinary audio/noise retains the Burg estimate. This is local
 // order selection, not recognition of any test frequency or sample-rate pair.
-fn predictable_model(x: &[f64]) -> Option<Vec<f64>> {
-    predictable_model_at_stride(x, 1)
+#[derive(Default)]
+struct FitScratch {
+    residual: Vec<f64>,
+    columns: Vec<f64>,
 }
 
-fn predictable_strided_model(x: &[f64]) -> Option<(Vec<f64>, usize)> {
+fn predictable_model(x: &[f64]) -> Option<Vec<f64>> {
+    predictable_model_at_stride(x, 1, &mut FitScratch::default())
+}
+
+fn predictable_strided_model(x: &[f64], scratch: &mut FitScratch) -> Option<(Vec<f64>, usize)> {
     // Different lag spacings improve conditioning when the same short record
     // contains several nearby modes. Every fit uses all observed phases of
     // that spacing, the original residual threshold, and the Schur check.
@@ -198,8 +302,8 @@ fn predictable_strided_model(x: &[f64]) -> Option<(Vec<f64>, usize)> {
         .into_iter()
         .flat_map(|stride| {
             [
-                predictable_model_at_stride(x, stride),
-                reciprocal_model(x, stride),
+                predictable_model_at_stride(x, stride, scratch),
+                reciprocal_model(x, stride, scratch),
             ]
             .into_iter()
             .flatten()
@@ -215,12 +319,12 @@ fn predictable_strided_model(x: &[f64]) -> Option<(Vec<f64>, usize)> {
 // Both model fits use the same two-pass QR column reduction and addition order.
 fn orthogonalize(
     v: &mut [f64],
-    basis: &[Vec<f64>],
+    basis: &[f64],
     r: &mut [[f64; ORDER]; ORDER],
     column: usize,
 ) -> f64 {
     for _ in 0..2 {
-        for (j, q) in basis.iter().enumerate() {
+        for (j, q) in basis.chunks_exact(v.len()).enumerate() {
             let dot: f64 = v.iter().zip(q).map(|(a, b)| a * b).sum();
             r[j][column] += dot;
             for (value, q) in v.iter_mut().zip(q) {
@@ -231,7 +335,7 @@ fn orthogonalize(
     v.iter().map(|v| v * v).sum::<f64>().sqrt()
 }
 
-fn reciprocal_model(x: &[f64], stride: usize) -> Option<Vec<f64>> {
+fn reciprocal_model(x: &[f64], stride: usize, scratch: &mut FitScratch) -> Option<Vec<f64>> {
     // A stationary real modal signal has a reciprocal annihilating
     // polynomial: a[j] = a[order-j]. Fit that constraint directly instead of
     // allowing roundoff to split marginal conjugate pole pairs across the
@@ -244,41 +348,43 @@ fn reciprocal_model(x: &[f64], stride: usize) -> Option<Vec<f64>> {
             break;
         }
         let count = x.len() - offset;
-        let mut residual: Vec<_> = (offset..x.len()).map(|i| -x[i] - x[i - offset]).collect();
+        let residual = &mut scratch.residual;
+        residual.clear();
+        residual.extend((offset..x.len()).map(|i| -x[i] - x[i - offset]));
         let energy: f64 = x[offset..].iter().map(|v| v * v).sum();
         if energy == 0. {
             continue;
         }
         let minimum_norm = energy.sqrt() * 1e-12;
-        let mut basis: Vec<Vec<f64>> = Vec::new();
+        let columns = &mut scratch.columns;
+        columns.resize(pairs * count, 0.);
         let mut r = [[0.; ORDER]; ORDER];
         let mut projections = [0.; ORDER];
         let mut valid = true;
         for column in 0..pairs {
             let lag = (column + 1) * stride;
-            let mut v: Vec<_> = (offset..x.len())
-                .map(|i| {
-                    if column + 1 == pairs {
-                        x[i - lag]
-                    } else {
-                        x[i - lag] + x[i - offset + lag]
-                    }
-                })
-                .collect();
-            let norm = orthogonalize(&mut v, &basis, &mut r, column);
+            let (basis, rest) = columns.split_at_mut(column * count);
+            let v = &mut rest[..count];
+            for (dest, i) in v.iter_mut().zip(offset..x.len()) {
+                *dest = if column + 1 == pairs {
+                    x[i - lag]
+                } else {
+                    x[i - lag] + x[i - offset + lag]
+                };
+            }
+            let norm = orthogonalize(v, basis, &mut r, column);
             if norm < minimum_norm {
                 valid = false;
                 break;
             }
             r[column][column] = norm;
-            for value in &mut v {
+            for value in v.iter_mut() {
                 *value /= norm;
             }
-            projections[column] = residual.iter().zip(&v).map(|(a, b)| a * b).sum();
+            projections[column] = residual.iter().zip(v.iter()).map(|(a, b)| a * b).sum();
             for i in 0..count {
                 residual[i] -= projections[column] * v[i];
             }
-            basis.push(v);
         }
         if !valid || residual.iter().map(|v| v * v).sum::<f64>() >= energy * 1e-20 {
             continue;
@@ -301,38 +407,45 @@ fn reciprocal_model(x: &[f64], stride: usize) -> Option<Vec<f64>> {
     None
 }
 
-fn predictable_model_at_stride(x: &[f64], stride: usize) -> Option<Vec<f64>> {
+fn predictable_model_at_stride(
+    x: &[f64],
+    stride: usize,
+    scratch: &mut FitScratch,
+) -> Option<Vec<f64>> {
     let offset = ORDER * stride;
     if x.len() < 2 * offset {
         return None;
     }
     let count = x.len() - offset;
-    let mut residual: Vec<_> = x[offset..].iter().map(|x| -x).collect();
+    let residual = &mut scratch.residual;
+    residual.clear();
+    residual.extend(x[offset..].iter().map(|x| -x));
     let energy: f64 = residual.iter().map(|v| v * v).sum();
     if energy == 0.0 {
         return None;
     }
     let minimum_norm = energy.sqrt() * 1e-12;
-    let mut basis: Vec<Vec<f64>> = Vec::new();
+    let columns = &mut scratch.columns;
     let mut r = [[0.0; ORDER]; ORDER];
     let mut projections = [0.0; ORDER];
     for column in 0..ORDER {
         let lag = (column + 1) * stride;
-        let mut v = x[offset - lag..x.len() - lag].to_vec();
-        let norm = orthogonalize(&mut v, &basis, &mut r, column);
+        columns.resize((column + 1) * count, 0.);
+        let (basis, v) = columns.split_at_mut(column * count);
+        v.copy_from_slice(&x[offset - lag..x.len() - lag]);
+        let norm = orthogonalize(v, basis, &mut r, column);
         if norm < minimum_norm {
             return None;
         }
         r[column][column] = norm;
-        for value in &mut v {
+        for value in v.iter_mut() {
             *value /= norm;
         }
-        let projection: f64 = residual.iter().zip(&v).map(|(a, b)| a * b).sum();
+        let projection: f64 = residual.iter().zip(v.iter()).map(|(a, b)| a * b).sum();
         projections[column] = projection;
         for i in 0..count {
             residual[i] -= projection * v[i];
         }
-        basis.push(v);
         if residual.iter().map(|v| v * v).sum::<f64>() < energy * 1e-20 {
             let order = column + 1;
             let mut a = vec![0.0; order + 1];
@@ -374,6 +487,55 @@ fn schur_stable(a: &[f64]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_forecasts_match_rotating_history_bit_for_bit() {
+        for stride in [1, 2, 4, 8] {
+            for poles in [1, 2, 7, ORDER] {
+                let order = stride * poles;
+                for scale in [0., f64::from_bits(17), 0.5] {
+                    let observed: Vec<_> = (0..order)
+                        .map(|n| ((n * 31 % 17) as f64 - 8.) * scale)
+                        .collect();
+                    let coefficients: Vec<_> = (0..poles)
+                        .map(|j| {
+                            if poles == 1 {
+                                -1.
+                            } else {
+                                ((j * 7 % 11) as f64 - 5.) / 32.
+                            }
+                        })
+                        .collect();
+                    let peak = 0.7;
+                    let mut state = observed.clone();
+                    let expected: Vec<_> = (0..1153)
+                        .map(|_| {
+                            let next = -coefficients
+                                .iter()
+                                .zip(state.iter().rev().skip(stride - 1).step_by(stride))
+                                .map(|(a, x)| a * x)
+                                .sum::<f64>();
+                            state.rotate_left(1);
+                            state[order - 1] = next;
+                            (next * peak).to_bits()
+                        })
+                        .collect();
+                    let mut actual = vec![f64::NAN; expected.len()];
+                    assert!(forecast(
+                        &observed,
+                        &coefficients,
+                        stride,
+                        peak,
+                        actual.iter_mut()
+                    ));
+                    assert!(
+                        actual.iter().zip(&expected).all(|(a, b)| a.to_bits() == *b),
+                        "stride {stride}, poles {poles}, scale {scale}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn endpoint_continuation_matches_unseen_tones_and_bounds_poor_models() {

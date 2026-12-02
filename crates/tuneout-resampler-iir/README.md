@@ -1,6 +1,6 @@
 # Infinite
 
-**1.0.0** · `tuneout-resampler-iir` · Rust 1.89+
+**1.1.0** · `tuneout-resampler-iir` · Rust 1.89+
 
 A mixed FIR/IIR sample-rate converter for interleaved f64/f32 PCM, with independent
 channels and RustFFT 6.4.1 as its runtime dependency. [Apache 2.0](LICENSE);
@@ -10,7 +10,7 @@ see [NOTICE.md](NOTICE.md).
 
 ```toml
 [dependencies]
-tuneout-resampler-iir = { git = "https://github.com/studio-nodoka/tuneout-resampler", tag = "v1.0.0" }
+tuneout-resampler-iir = { git = "https://github.com/studio-nodoka/tuneout-resampler", tag = "v1.1.0" }
 ```
 
 ```rust
@@ -60,7 +60,10 @@ filtering and preserve sample bits.
 ## Performance and limits
 
 Construct and process on a worker, then queue PCM for the audio callback.
-Construction and processing can allocate; reuse the converter and output capacity.
+Reuse the converter and its f64 output buffer across calls. Infinite keeps
+overlapping input in sliding buffers. On a warmed stream, calls to `process_f32`
+that return no samples can avoid allocation. Predictive startup can do work on
+these early calls.
 
 Lookahead is about **410–490 ms** for the documented common pairs.
 `filter_info().startup_lookahead_frames` gives the initial input requirement;

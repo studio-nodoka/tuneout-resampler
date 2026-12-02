@@ -2,7 +2,7 @@
 
 Two Rust sample-rate converters for interleaved PCM: **Finite** and **Infinite**.
 Use either independently, without an application framework or audio-device dependency.
-Both engines share release version **1.0.0** and are versioned together.
+Finite and Infinite share version **1.1.0**.
 
 | | Finite | Infinite |
 | --- | --- | --- |
@@ -28,9 +28,9 @@ Requires **Rust 1.89 or newer**. Choose the package you need:
 
 ```toml
 [dependencies]
-tuneout-resampler = { git = "https://github.com/studio-nodoka/tuneout-resampler", tag = "v1.0.0" }
+tuneout-resampler = { git = "https://github.com/studio-nodoka/tuneout-resampler", tag = "v1.1.0" }
 # Or:
-tuneout-resampler-iir = { git = "https://github.com/studio-nodoka/tuneout-resampler", tag = "v1.0.0" }
+tuneout-resampler-iir = { git = "https://github.com/studio-nodoka/tuneout-resampler", tag = "v1.1.0" }
 ```
 
 Each engine guide has a complete streaming example and its configuration options.
@@ -64,9 +64,8 @@ cargo test --release --locked --workspace --doc
 cargo doc --locked --workspace --no-deps
 ```
 
-Add `--offline` when dependencies are cached. CI configures native tests and
-cross-target checks; cross-compilation does not establish execution or performance
-on another processor. Tests and examples are development tools.
+Add `--offline` when dependencies are cached. Run native tests and cross-target
+checks locally. Measure performance on the processor used for playback.
 
 ## License
 

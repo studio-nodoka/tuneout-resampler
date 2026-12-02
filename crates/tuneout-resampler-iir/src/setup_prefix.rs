@@ -5,31 +5,86 @@
 //! Phase exponentials and coefficient rounding retain their original paths.
 use crate::complex::Wide as W;
 
+// Both setup and streaming use the same coefficient arithmetic. Only independent
+// phases occupy SIMD lanes; accumulation of audio samples stays in f64_dot.
+#[derive(Clone, Copy)]
+pub(crate) struct RowKernel(RowFn);
+
+type RowFn = unsafe fn(W, usize, u32, &[u32], &mut [&mut [f64]]);
+
+impl RowKernel {
+    pub(crate) fn detect() -> Option<Self> {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("fma") {
+                return Some(Self(x86::avx512));
+            }
+            if std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("fma") {
+                return Some(Self(x86::avx));
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return Some(Self(neon::construct));
+        }
+        None
+    }
+
+    /// Write all taps in the supplied phase order.
+    pub(crate) fn fill(
+        self,
+        alpha: W,
+        radius: usize,
+        l: u32,
+        phases: &[u32],
+        rows: &mut [&mut [f64]],
+    ) {
+        debug_assert_eq!(phases.len(), rows.len());
+        // SAFETY: Only hardware features reported by the detector reach this
+        // function. The kernels use bounded slices and fixed-size vector loads.
+        unsafe { (self.0)(alpha, radius, l, phases, rows) };
+    }
+}
+
 pub(crate) fn rows(alpha: W, radius: usize, l: u32) -> Option<Vec<Vec<f64>>> {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("fma") {
-            // SAFETY: Runtime dispatch checks OS state and all required ISA;
-            // the private implementation loads/stores fixed-size local arrays.
-            return Some(unsafe { x86::avx512(alpha, radius, l) });
+    Some(row_bank(alpha, radius, l, RowKernel::detect()?))
+}
+
+fn row_bank(alpha: W, radius: usize, l: u32, kernel: RowKernel) -> Vec<Vec<f64>> {
+    let taps = 2 * radius + 1;
+    let mut result = vec![vec![0.; taps]; l as usize];
+    let representatives = l as usize / 2 + 1;
+    for (group, chunk) in result[..representatives].chunks_mut(8).enumerate() {
+        let phases: [u32; 8] = std::array::from_fn(|lane| (8 * group + lane) as u32);
+        let active = chunk.len();
+        let mut slots: [&mut [f64]; 8] = Default::default();
+        for (slot, row) in slots.iter_mut().zip(chunk) {
+            *slot = row;
         }
-        if std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("fma") {
-            return Some(unsafe { x86::avx(alpha, radius, l) });
+        kernel.fill(alpha, radius, l, &phases[..active], &mut slots[..active]);
+    }
+    // The opposite nonzero phase reverses indices 1..taps; index zero lies
+    // outside the compact support for both phases.
+    for phase in 1..(l as usize).div_ceil(2) {
+        let (source, destination) = result.split_at_mut(l as usize - phase);
+        for j in 1..taps {
+            destination[0][j] = source[phase][taps - j];
         }
     }
-    #[cfg(target_arch = "aarch64")]
-    if std::arch::is_aarch64_feature_detected!("neon") {
-        return Some(unsafe { neon::construct(alpha, radius, l) });
-    }
-    let _ = (alpha, radius, l);
-    None
+    result
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 macro_rules! implementation {
     ($name:ident,$feature:literal,$n:expr,$v:ty,$zero:ident,$set:ident,$load:ident,$store:ident,$add:ident,$sub:ident,$mul:ident,$fma:ident,$neg:ident) => {
         #[target_feature(enable=$feature)]
-        pub(super) unsafe fn $name(alpha: W, radius: usize, l: u32) -> Vec<Vec<f64>> {
+        pub(super) unsafe fn $name(
+            alpha: W,
+            radius: usize,
+            l: u32,
+            phases: &[u32],
+            rows: &mut [&mut [f64]],
+        ) {
             unsafe {
                 #[derive(Clone, Copy)]
                 struct D {
@@ -113,23 +168,14 @@ macro_rules! implementation {
                 let two = splat!(W::from(2.));
                 let span = splat!(W::from(1. / (crate::prefix::B - crate::prefix::A)));
                 let lower = splat!(W::from(crate::prefix::A));
-                let taps = 2 * radius + 1;
-                let mut result = vec![vec![0.; taps]; l as usize];
-                // The opposite nonzero phase reverses indices1..taps;
-                // index0 lies beyond the compact support for both phases.
-                let representatives = l as usize / 2 + 1;
-                for phase in (0..representatives).step_by($n) {
-                    let active = $n.min(representatives - phase);
-                    let u: Vec<W> = (0..$n)
-                        .map(|lane| {
-                            W::from((phase + lane.min(active - 1)) as f64) / W::from(f64::from(l))
-                        })
-                        .collect();
+                for phase in (0..phases.len()).step_by($n) {
+                    let active = $n.min(phases.len() - phase);
+                    let u: [W; $n] = std::array::from_fn(|lane| {
+                        W::from(f64::from(phases[phase + lane.min(active - 1)]))
+                            / W::from(f64::from(l))
+                    });
                     for future in [false, true] {
-                        let offset: Vec<W> = u
-                            .iter()
-                            .map(|&u| if future { W::from(1.) - u } else { u })
-                            .collect();
+                        let offset = u.map(|u| if future { W::from(1.) - u } else { u });
                         let mut hi = [0.; $n];
                         let mut lo = hi;
                         for lane in 0..$n {
@@ -146,6 +192,7 @@ macro_rules! implementation {
                             $store(t_values.as_mut_ptr(), $add(t.hi, t.lo));
                             let in_support =
                                 t_values.iter().take(active).any(|&t| t < crate::prefix::B);
+                            let index = if future { radius + j + 1 } else { radius - j };
                             if in_support {
                                 let segments =
                                     t_values.map(|t| ((t / 2.).floor() as usize).min(79));
@@ -158,19 +205,35 @@ macro_rules! implementation {
                                     }
                                 );
                                 let mut h = zero!();
-                                for k in (0..=crate::prefix::core_polynomial::DEGREE).rev() {
-                                    for lane in 0..$n {
-                                        (hi[lane], lo[lane]) =
-                                            crate::prefix::core_polynomial::COEFFICIENTS
-                                                [segments[lane]][k];
+                                if segments[..active].iter().all(|&s| s == segments[0]) {
+                                    for &(hi, lo) in crate::prefix::core_polynomial::COEFFICIENTS
+                                        [segments[0]]
+                                        .iter()
+                                        .rev()
+                                    {
+                                        h = plus!(
+                                            times!(h, x),
+                                            D {
+                                                hi: $set(hi),
+                                                lo: $set(lo)
+                                            }
+                                        );
                                     }
-                                    h = plus!(
-                                        times!(h, x),
-                                        D {
-                                            hi: $load(hi.as_ptr()),
-                                            lo: $load(lo.as_ptr())
+                                } else {
+                                    for k in (0..=crate::prefix::core_polynomial::DEGREE).rev() {
+                                        for lane in 0..$n {
+                                            (hi[lane], lo[lane]) =
+                                                crate::prefix::core_polynomial::COEFFICIENTS
+                                                    [segments[lane]][k];
                                         }
-                                    );
+                                        h = plus!(
+                                            times!(h, x),
+                                            D {
+                                                hi: $load(hi.as_ptr()),
+                                                lo: $load(lo.as_ptr())
+                                            }
+                                        );
+                                    }
                                 }
                                 let window = if t_values
                                     .iter()
@@ -179,21 +242,28 @@ macro_rules! implementation {
                                 {
                                     one!()
                                 } else {
-                                    // The original division by512 is an exact power-of-two scale.
+                                    // The original denominator is an exact power of two.
                                     let x =
                                         minus!(times!(two, times!(minus!(t, lower), span)), one!());
+                                    let twice_x = times!(two, x);
                                     let mut b1 = zero!();
                                     let mut b2 = zero!();
                                     for &(a, b) in
                                         crate::prefix::partition::COEFFICIENTS[1..].iter().rev()
                                     {
-                                        let c = plus!(splat!(W::from(a)), splat!(W::from(b)));
-                                        let b = minus!(plus!(c, times!(times!(two, x), b1)), b2);
+                                        let c = D {
+                                            hi: $set(a),
+                                            lo: $set(b),
+                                        };
+                                        let b = minus!(plus!(c, times!(twice_x, b1)), b2);
                                         b2 = b1;
                                         b1 = b;
                                     }
                                     let (a, b) = crate::prefix::partition::COEFFICIENTS[0];
-                                    let c = plus!(splat!(W::from(a)), splat!(W::from(b)));
+                                    let c = D {
+                                        hi: $set(a),
+                                        lo: $set(b),
+                                    };
                                     minus!(one!(), minus!(plus!(c, times!(x, b1)), b2))
                                 };
                                 // turnon clamps each endpoint independently, including
@@ -215,50 +285,68 @@ macro_rules! implementation {
                                 let value = times!(times!(h, alpha_v), window);
                                 let mut out = [0.; $n];
                                 $store(out.as_mut_ptr(), $add(value.hi, value.lo));
-                                let index = if future { radius + j + 1 } else { radius - j };
                                 for lane in 0..active {
-                                    if t_values[lane] < crate::prefix::B {
-                                        result[phase + lane][index] = out[lane];
-                                    }
+                                    rows[phase + lane][index] = if t_values[lane] < crate::prefix::B
+                                    {
+                                        out[lane]
+                                    } else {
+                                        0.
+                                    };
+                                }
+                            } else {
+                                for row in &mut rows[phase..phase + active] {
+                                    row[index] = 0.;
                                 }
                             }
                         }
                     }
                 }
-                for phase in 1..(l as usize).div_ceil(2) {
-                    let (source, destination) = result.split_at_mut(l as usize - phase);
-                    for j in 1..taps {
-                        destination[0][j] = source[phase][taps - j];
-                    }
-                }
-                result
             }
         }
     };
 }
 
+type WeightFn = unsafe fn(&[W], usize, f64, W, &mut [f64]);
+
+#[derive(Clone, Copy)]
+pub(crate) struct WeightKernel(WeightFn);
+
+impl WeightKernel {
+    pub(crate) fn detect() -> Option<Self> {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("fma") {
+                return Some(Self(x86::weights_avx512));
+            }
+            if std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("fma") {
+                return Some(Self(x86::weights_avx));
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return Some(Self(neon::weights_neon));
+        }
+        None
+    }
+
+    pub(crate) fn fill(self, x: &[W], half: usize, beta: f64, den: W, out: &mut [f64]) {
+        assert_eq!(x.len(), out.len());
+        // SAFETY: The backend was constructed after checking the required features.
+        unsafe { (self.0)(x, half, beta, den, out) }
+    }
+}
+
 pub(crate) fn weights(x: &[W], half: usize, beta: f64, den: W) -> Option<Vec<f64>> {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("fma") {
-            return Some(unsafe { x86::weights_avx512(x, half, beta, den) });
-        }
-        if std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("fma") {
-            return Some(unsafe { x86::weights_avx(x, half, beta, den) });
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    if std::arch::is_aarch64_feature_detected!("neon") {
-        return Some(unsafe { neon::weights_neon(x, half, beta, den) });
-    }
-    let _ = (x, half, beta, den);
-    None
+    let kernel = WeightKernel::detect()?;
+    let mut out = vec![0.; x.len()];
+    kernel.fill(x, half, beta, den, &mut out);
+    Some(out)
 }
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 macro_rules! weight_implementation {
     ($name:ident,$feature:literal,$n:expr,$v:ty,$zero:ident,$set:ident,$load:ident,$store:ident,$add:ident,$sub:ident,$mul:ident,$div:ident,$fma:ident,$neg:ident)=>{
         #[target_feature(enable=$feature)]
-        pub(super) unsafe fn $name(input:&[W],half:usize,beta:f64,den:W)->Vec<f64> {
+        pub(super) unsafe fn $name(input:&[W],half:usize,beta:f64,den:W,result:&mut[f64]) {
             unsafe {
                 #[derive(Clone,Copy)]struct D {hi:$v,lo:$v}
                 #[derive(Clone,Copy)]struct Z {re:D,im:D}
@@ -277,7 +365,6 @@ macro_rules! weight_implementation {
                 macro_rules! from_lanes {($a:expr)=>{{let a=$a;let mut hi=[0.;$n];let mut lo=hi;for lane in 0..$n{(hi[lane],lo[lane])=a[lane].parts();}D{hi:$load(hi.as_ptr()),lo:$load(lo.as_ptr())}}}}
                 macro_rules! choose {($current:expr,$old:expr,$active:expr)=>{{let current=$current;let old=$old;let active=$active;let mut hi=[0.;$n];let mut lo=hi;let mut old_hi=hi;let mut old_lo=hi;$store(hi.as_mut_ptr(),current.hi);$store(lo.as_mut_ptr(),current.lo);$store(old_hi.as_mut_ptr(),old.hi);$store(old_lo.as_mut_ptr(),old.lo);for lane in 0..$n{if !active[lane]{hi[lane]=old_hi[lane];lo[lane]=old_lo[lane];}}D{hi:$load(hi.as_ptr()),lo:$load(lo.as_ptr())}}}}
                 let pi=splat!(W::from(std::f64::consts::PI)+W::from(1.2246467991473532e-16));
-                let mut result=Vec::with_capacity(input.len());
                 for first in (0..input.len()).step_by($n){
                     let count=$n.min(input.len()-first);let mut xs=[W::from(0.);$n];
                     let mut valid=[false;$n];let mut nonzero=valid;
@@ -298,8 +385,8 @@ macro_rules! weight_implementation {
                     let mut s=one!();let mut t=s;let mut active=[true;$n];
                     for k in 1..=160{let next_t=quotient!(times!(t,q),splat!(W::from((k*k)as f64)));let next_s=plus!(s,next_t);t=choose!(next_t,t,active);s=choose!(next_s,s,active);let tv=values!(t);let sv=values!(s);for lane in 0..$n{if tv[lane].abs()<sv[lane].abs()*1e-34{active[lane]=false;}}if !active.iter().any(|&a|a){break}}
                     let output=values!(quotient!(times!(sinc,s),splat!(den)));
-                    for lane in 0..count{result.push(if valid[lane]{output[lane]}else{0.});}
-                }result
+                    for lane in 0..count{result[first+lane]=if valid[lane]{output[lane]}else{0.};}
+                }
             }
         }
     };
@@ -440,20 +527,62 @@ mod neon {
 mod tests {
     use super::*;
     #[test]
+    fn stored_polynomial_parts_are_already_normalized() {
+        for &(hi, lo) in crate::prefix::partition::COEFFICIENTS.iter().chain(
+            crate::prefix::core_polynomial::COEFFICIENTS
+                .iter()
+                .flatten(),
+        ) {
+            let normalized = (W::from(hi) + W::from(lo)).parts();
+            assert_eq!(
+                (hi.to_bits(), lo.to_bits()),
+                (normalized.0.to_bits(), normalized.1.to_bits())
+            );
+        }
+    }
+
+    #[test]
+    fn synthesis_weights_preserve_scalar_rounding_near_clock_boundaries() {
+        let Some(kernel) = WeightKernel::detect() else {
+            return;
+        };
+        let half = crate::prefix::HALF;
+        let beta = crate::prefix::BETA;
+        let den = crate::core_pipeline::i0(W::from(beta));
+        for period in [513u64, 44099, 4 * u64::from(u32::MAX) - 4] {
+            for phase in [1, 2, period / 3, period / 2, period - 2, period - 1] {
+                let u = W::from(phase as f64) / W::from(period as f64);
+                let x: Vec<_> = (-(half as i32) + 1..=half as i32)
+                    .map(|j| u - W::from(f64::from(j)))
+                    .collect();
+                let mut actual = vec![0.; x.len()];
+                kernel.fill(&x, half, beta, den, &mut actual);
+                for (i, (&v, t)) in actual.iter().zip(x).enumerate() {
+                    let original = crate::core_pipeline::weight(t, half, beta, den);
+                    assert_eq!(
+                        v.to_bits(),
+                        original.value().to_bits(),
+                        "period={period} phase={phase} tap={i}"
+                    );
+                }
+            }
+        }
+    }
+    #[test]
     fn all_available_setup_backends_match_dispatched_coefficients() {
         let alpha = W::from(147.) / W::from(320.);
         let radius = (crate::prefix::B / alpha.value()).ceil() as usize;
         if let Some(expected) = rows(alpha, radius, 7) {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             if std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("fma") {
-                let actual = unsafe { x86::avx(alpha, radius, 7) };
+                let actual = row_bank(alpha, radius, 7, RowKernel(x86::avx));
                 for (a, b) in actual.iter().flatten().zip(expected.iter().flatten()) {
                     assert_eq!(a.to_bits(), b.to_bits());
                 }
             }
             #[cfg(target_arch = "aarch64")]
             {
-                let actual = unsafe { neon::construct(alpha, radius, 7) };
+                let actual = row_bank(alpha, radius, 7, RowKernel(neon::construct));
                 for (a, b) in actual.iter().flatten().zip(expected.iter().flatten()) {
                     assert_eq!(a.to_bits(), b.to_bits());
                 }
@@ -466,14 +595,16 @@ mod tests {
         if let Some(expected) = weights(&xs, 64, 48., den) {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             if std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("fma") {
-                let actual = unsafe { x86::weights_avx(&xs, 64, 48., den) };
+                let mut actual = vec![0.; xs.len()];
+                WeightKernel(x86::weights_avx).fill(&xs, 64, 48., den, &mut actual);
                 for (a, b) in actual.iter().zip(expected) {
                     assert_eq!(a.to_bits(), b.to_bits());
                 }
             }
             #[cfg(target_arch = "aarch64")]
             {
-                let actual = unsafe { neon::weights_neon(&xs, 64, 48., den) };
+                let mut actual = vec![0.; xs.len()];
+                WeightKernel(neon::weights_neon).fill(&xs, 64, 48., den, &mut actual);
                 for (a, b) in actual.iter().zip(expected) {
                     assert_eq!(a.to_bits(), b.to_bits());
                 }

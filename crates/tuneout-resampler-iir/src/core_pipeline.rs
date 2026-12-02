@@ -843,10 +843,16 @@ impl CorePipeline {
             return;
         }
         if self.synthesis.is_empty() {
-            for i in 0..frames {
+            debug_assert_eq!(left.output_clock, right.output_clock);
+            let mut weights = [0.; 2 * prefix::HALF];
+            for (i, frame) in values.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 let at = first + i as u64;
-                values[2 * i] = self.output(left, at, windows[0], origin);
-                values[2 * i + 1] = self.output(right, at, windows[1], origin);
+                // The clock determines the weights. Both channels advance their
+                // own recurrence and apply the original direct dot product.
+                frame[0] =
+                    self.output_with_weights::<false>(left, at, windows[0], origin, &mut weights);
+                frame[1] =
+                    self.output_with_weights::<true>(right, at, windows[1], origin, &mut weights);
             }
             return;
         }
@@ -1023,6 +1029,17 @@ impl CorePipeline {
     }
 
     pub fn output(&self, state: &mut PipelineState, out: u64, window: &[f64], origin: i128) -> W {
+        self.output_with_weights::<false>(state, out, window, origin, &mut [0.; 2 * prefix::HALF])
+    }
+
+    fn output_with_weights<const REUSE: bool>(
+        &self,
+        state: &mut PipelineState,
+        out: u64,
+        window: &[f64],
+        origin: i128,
+        temporary: &mut [f64; 2 * prefix::HALF],
+    ) -> W {
         let denominator = u64::from(self.output) * self.r as u64;
         let (center, rem) = match state.output_clock {
             Some((next, center, rem)) if next == out => (center, rem),
@@ -1080,17 +1097,23 @@ impl CorePipeline {
         } else {
             Some((out % self.period) as usize * 2 * prefix::HALF)
         };
-        let temporary;
         let weights = if let Some(row) = row {
             &self.synthesis[row..row + 2 * prefix::HALF]
         } else {
-            let u = W::from(rem as f64) / W::from(denominator as f64);
-            temporary = (0..2 * prefix::HALF)
-                .map(|i| {
-                    let j = i as i128 - prefix::HALF as i128 + 1;
-                    weight(u - W::from(j as f64), prefix::HALF, prefix::BETA, self.den).value()
-                })
-                .collect::<Vec<_>>();
+            if !REUSE {
+                let u = W::from(rem as f64) / W::from(denominator as f64);
+                let arguments: [W; 2 * prefix::HALF] = std::array::from_fn(|i| {
+                    let j = i as i64 - prefix::HALF as i64 + 1;
+                    u - W::from(j as f64)
+                });
+                if let Some(kernel) = crate::setup_prefix::WeightKernel::detect() {
+                    kernel.fill(&arguments, prefix::HALF, prefix::BETA, self.den, temporary);
+                } else {
+                    for (w, x) in temporary.iter_mut().zip(arguments) {
+                        *w = weight(x, prefix::HALF, prefix::BETA, self.den).value();
+                    }
+                }
+            }
             &temporary[..]
         };
         let range = state.q_head..state.q_head + 2 * prefix::HALF;
@@ -1298,6 +1321,7 @@ mod stereo_pipeline_exact_tests {
     #[test]
     fn stereo_synthesis_keeps_both_independent_mono_clocks_and_dd_parts() {
         for (input, output) in [
+            (44099, 48000),
             (44100, 48000),
             (48000, 44100),
             (96000, 44100),

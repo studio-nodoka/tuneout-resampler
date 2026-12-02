@@ -188,7 +188,7 @@ impl Prefix {
     }
     fn make_row(&self, phase: u32) -> (i64, Vec<f64>) {
         let u = Wide::from(f64::from(phase)) / Wide::from(f64::from(self.l));
-        let mut result = vec![Wide::from(0.); 2 * self.radius + 1];
+        let mut result = vec![0.; 2 * self.radius + 1];
         for future in [false, true] {
             let offset = if future { Wide::from(1.) - u } else { u };
             for j in 0..=self.radius {
@@ -198,16 +198,12 @@ impl Prefix {
                 }
                 let t = (Wide::from(j as f64) + offset) * self.alpha;
                 if t.value() < B {
-                    result[(lag + self.radius as i64) as usize] =
-                        polynomial_core(t) * self.alpha * (Wide::from(1.) - turnon(t));
+                    result[(self.radius as i64 - lag) as usize] =
+                        (polynomial_core(t) * self.alpha * (Wide::from(1.) - turnon(t))).value();
                 }
             }
         }
-        result.reverse();
-        (
-            -(self.radius as i64),
-            result.into_iter().map(Wide::value).collect(),
-        )
+        (-(self.radius as i64), result)
     }
     #[cfg(test)]
     fn make_row_reference(&self, phase: u32) -> (i64, Vec<f64>) {
@@ -249,9 +245,72 @@ impl Prefix {
         )
     }
 
+    pub(crate) fn direct_kernel(&self) -> Option<crate::setup_prefix::RowKernel> {
+        if self.rows.is_empty() && self.taps_per_output() <= 4_194_304 / 8 {
+            crate::setup_prefix::RowKernel::detect()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn output_direct<const CHANNELS: usize>(
+        &self,
+        kernel: crate::setup_prefix::RowKernel,
+        first: u64,
+        values: &mut [f64],
+        windows: [&[f64]; CHANNELS],
+        origin: i128,
+        scratch: &mut Vec<f64>,
+    ) {
+        debug_assert_eq!(values.len() % CHANNELS, 0);
+        let taps = self.taps_per_output();
+        let lanes = (4_194_304 / 8 / taps).min(8);
+        let distinct = (values.len() / CHANNELS).min(self.l as usize);
+        for start in (0..distinct).step_by(lanes) {
+            let frames = lanes.min(distinct - start);
+            let mut phases = [0; 8];
+            let mut starts = [0; 8];
+            for lane in 0..frames {
+                let clock = u128::from(first + (start + lane) as u64) * u128::from(self.m);
+                phases[lane] = (clock % u128::from(self.l)) as u32;
+                let anchor = (clock / u128::from(self.l)) as i128;
+                starts[lane] = usize::try_from(anchor - self.radius as i128 - origin)
+                    .expect("retained direct prefix edge");
+            }
+            scratch.resize(frames * taps, 0.);
+            let mut rows: [&mut [f64]; 8] = Default::default();
+            for (row, dst) in rows.iter_mut().zip(scratch.chunks_exact_mut(taps)) {
+                *row = dst;
+            }
+            kernel.fill(
+                self.alpha,
+                self.radius,
+                self.l,
+                &phases[..frames],
+                &mut rows[..frames],
+            );
+            // Each later rational period advances the input anchor by m and
+            // uses identical coefficients. Cover only the outputs requested in
+            // this block, preserving each channel's direct dot and sum order.
+            for (period, output) in values.chunks_mut(distinct * CHANNELS).enumerate() {
+                if start >= output.len() / CHANNELS {
+                    break;
+                }
+                let frames = (output.len() / CHANNELS - start).min(frames);
+                for i in 0..frames {
+                    let begin = starts[i] + period * self.m as usize;
+                    for ch in 0..CHANNELS {
+                        output[(start + i) * CHANNELS + ch] =
+                            crate::f64_dot::dot(&windows[ch][begin..begin + taps], rows[i]);
+                    }
+                }
+            }
+        }
+    }
+
     /// Repeated exact rational phases share coefficients across periods. Only
     /// already requested outputs are batched, so this introduces no lookahead.
-    /// Scratch has a fixed4MiB admission cap for every ratio and channel count.
+    /// Scratch has a 4 MiB admission cap for every ratio and channel count.
     pub fn output_block(
         &self,
         first: u64,
@@ -260,6 +319,9 @@ impl Prefix {
         origin: i128,
         scratch: &mut Vec<f64>,
     ) {
+        if let Some(kernel) = self.direct_kernel() {
+            return self.output_direct(kernel, first, values, [window], origin, scratch);
+        }
         let mut done = 0;
         let l = self.l as usize;
         let m = self.m as usize;
@@ -437,6 +499,93 @@ impl Prefix {
 #[cfg(test)]
 mod cache_geometry_tests {
     use super::*;
+    #[test]
+    fn direct_stereo_reuses_coefficients_at_arbitrary_clock_origins() {
+        for (input, output) in [(48_000, 44_099), (44_099, 48_000), (257, 513)] {
+            let p = Prefix::new(input, output);
+            let Some(kernel) = p.direct_kernel() else {
+                continue;
+            };
+            let mut scratch = Vec::new();
+            let repeated = if p.l == 513 { 2 * p.l as usize + 3 } else { 11 };
+            for (first, count) in [(0, 1), (13, 15), (199, repeated), (u64::MAX - 19, 19)] {
+                let anchor = (u128::from(first) * u128::from(p.m) / u128::from(p.l)) as i128;
+                let origin = anchor - p.radius as i128;
+                let windows: [Vec<_>; 2] = std::array::from_fn(|ch| {
+                    (0..p.taps_per_output() + 2 * count)
+                        .map(|i| {
+                            if i % 7 == 0 {
+                                -0.
+                            } else {
+                                ((i * (ch + 31) % 257) as f64 - 127.) / 129.
+                            }
+                        })
+                        .collect()
+                });
+                let mut interleaved = vec![0.; 2 * count];
+                p.output_direct(
+                    kernel,
+                    first,
+                    &mut interleaved,
+                    [&windows[0], &windows[1]],
+                    origin,
+                    &mut scratch,
+                );
+                for (i, frame) in interleaved.chunks_exact(2).enumerate() {
+                    for ch in 0..2 {
+                        assert_eq!(
+                            frame[ch].to_bits(),
+                            p.output(first + i as u64, &windows[ch], origin)
+                                .value()
+                                .to_bits()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn arbitrary_phase_batches_preserve_direct_coefficients_at_every_tap() {
+        let Some(kernel) = crate::setup_prefix::RowKernel::detect() else {
+            return;
+        };
+        for (input, output) in [
+            (511, 513),
+            (44099, 48000),
+            (48000, 44099),
+            (384000, 44099),
+            (65537, 65539),
+            (u32::MAX, u32::MAX - 1),
+        ] {
+            let p = Prefix::new(input, output);
+            assert!(p.rows.is_empty());
+            let l = p.l;
+            let mut seed = 0x57e3_9371_u32;
+            for n in 1..=8 {
+                let mut phases = vec![0, 1, l / 2, l / 2 + 1, l - 2, l - 1];
+                for _ in 0..10 {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    phases.push(seed % l);
+                }
+                for group in phases.chunks(n) {
+                    let mut actual = vec![vec![f64::NAN; p.taps_per_output()]; group.len()];
+                    let mut slots: Vec<_> = actual.iter_mut().map(Vec::as_mut_slice).collect();
+                    kernel.fill(p.alpha, p.radius, p.l, group, &mut slots);
+                    for (row, &phase) in actual.iter().zip(group) {
+                        let (_, expected) = p.make_row(phase);
+                        for (i, (&a, b)) in row.iter().zip(expected).enumerate() {
+                            assert_eq!(
+                                a.to_bits(),
+                                b.to_bits(),
+                                "{input}->{output} phase {phase} tap {i}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn huge_reduced_phase_clock_uses_bounded_on_demand_fallback() {
         let prefix = Prefix::new(u32::MAX, u32::MAX - 1);

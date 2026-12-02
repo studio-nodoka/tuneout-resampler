@@ -53,6 +53,22 @@ fn reserved_queue<T>(capacity: usize) -> Result<VecDeque<T>, Error> {
     Ok(result)
 }
 
+// Promotion is exact for f32, and narrowing takes place only after the final
+// compensated merge. Both public precisions share the same f64 filter state.
+trait PcmSample: Copy + Default + Into<f64> {
+    fn from_f64(value: f64) -> Self;
+}
+impl PcmSample for f64 {
+    fn from_f64(value: f64) -> Self {
+        value
+    }
+}
+impl PcmSample for f32 {
+    fn from_f64(value: f64) -> Self {
+        value as f32
+    }
+}
+
 struct MonoWindow {
     origin: Option<i128>,
     samples: Vec<f64>,
@@ -89,9 +105,7 @@ pub struct InfiniteResampler {
     future: Vec<f64>,
     window: Vec<f64>,
     rolling_windows: Vec<MonoWindow>,
-    mirrored_windows: bool,
     window_head: usize,
-    window_append: Vec<f64>,
     #[cfg(test)]
     rolling_reuses: usize,
     #[cfg(test)]
@@ -99,7 +113,7 @@ pub struct InfiniteResampler {
     input_frames: u64,
     output_frames: u64,
     next_block: u64,
-    past_ready: bool,
+    past_channels: usize,
     finished: bool,
     bypass: bool,
 }
@@ -198,23 +212,23 @@ impl InfiniteResampler {
         };
         // All cached mono rows together retain the existing 64 MiB audio cap.
         // High-channel/large-support designs keep the admitted bulk fallback.
-        let mirrored_windows = window_count != 0
-            && window_count
-                .checked_mul(channels)
-                .and_then(|n| n.checked_mul(2))
-                .is_some_and(|n| n <= MAX_AUDIO_SAMPLES);
-        let cached_window_count = if mirrored_windows {
-            window_count * 2
+        // Extra room lets successive windows slide over the same contiguous PCM.
+        // Compact only when the next block exceeds that room.
+        let per_channel_limit = MAX_AUDIO_SAMPLES / channels;
+        let desired_slack = if window_count == 0 {
+            0
         } else {
-            window_count
+            (window_count / 4).max(BLOCK)
         };
+        // Common full windows advance by BLOCK. Partial blocks of spare capacity
+        // cannot defer a steady-state compaction. Use as many full blocks as fit,
+        // including when the ideal amount would exceed the per-channel limit.
+        let slack =
+            desired_slack.min(per_channel_limit.saturating_sub(window_count)) / BLOCK * BLOCK;
+        let cached_window_count = window_count + slack;
         let mut window = reserved(cached_window_count)?;
         let mut rolling_windows = Vec::new();
-        if window_count != 0
-            && window_count
-                .checked_mul(channels)
-                .is_some_and(|n| n <= MAX_AUDIO_SAMPLES)
-        {
+        if window_count != 0 && window_count <= per_channel_limit {
             rolling_windows = reserved(channels)?;
             rolling_windows.push(MonoWindow {
                 origin: None,
@@ -229,6 +243,15 @@ impl InfiniteResampler {
                 });
             }
         }
+        // On the cached path each complete channel window retains the overlap
+        // for its successor. The interleaved queue only needs the first block
+        // and its lookahead, plus one input chunk before drain_ready runs.
+        let retained = if rolling_windows.is_empty() {
+            retained
+        } else {
+            (lookahead + 2 * BLOCK) * channels
+        };
+        let active_channels = if info.bypass { 0 } else { channels };
         Ok(Self {
             envelope: if info.bypass {
                 None
@@ -238,13 +261,13 @@ impl InfiniteResampler {
                     output_rate,
                 ))
             },
-            envelope_channels: (0..channels)
+            envelope_channels: (0..active_channels)
                 .map(|_| crate::core_pipeline::PipelineState::default())
                 .collect(),
             prefix,
             prefix_values: Vec::new(),
             envelope_values: Vec::new(),
-            prefix_channels: (0..channels)
+            prefix_channels: (0..active_channels)
                 .map(|_| crate::prefix::PrefixState::default())
                 .collect(),
             prefix_scratch: Vec::new(),
@@ -261,12 +284,10 @@ impl InfiniteResampler {
             samples: reserved_queue(retained)?,
             sample_start: 0,
             past: reserved(endpoint_count)?,
-            future: reserved(endpoint_count)?,
+            future: Vec::new(),
             window,
             rolling_windows,
-            mirrored_windows,
             window_head: 0,
-            window_append: Vec::new(),
             #[cfg(test)]
             rolling_reuses: 0,
             #[cfg(test)]
@@ -274,7 +295,7 @@ impl InfiniteResampler {
             input_frames: 0,
             output_frames: 0,
             next_block: 0,
-            past_ready: false,
+            past_channels: 0,
             finished: false,
             bypass: info.bypass,
         })
@@ -292,6 +313,9 @@ impl InfiniteResampler {
         self.samples.clear();
         self.past.clear();
         self.future.clear();
+        if self.past.capacity() < self.future.capacity() {
+            std::mem::swap(&mut self.past, &mut self.future);
+        }
         self.window.clear();
         for cache in &mut self.rolling_windows {
             cache.origin = None;
@@ -299,7 +323,6 @@ impl InfiniteResampler {
             cache.head = 0;
         }
         self.window_head = 0;
-        self.window_append.clear();
         #[cfg(test)]
         {
             self.rolling_reuses = 0;
@@ -309,7 +332,7 @@ impl InfiniteResampler {
         self.input_frames = 0;
         self.output_frames = 0;
         self.next_block = 0;
-        self.past_ready = false;
+        self.past_channels = 0;
         self.finished = false;
     }
 
@@ -340,8 +363,7 @@ impl InfiniteResampler {
                     + self.future.capacity()
                     + self.window.capacity()
                     + self.prefix_values.capacity()
-                    + self.prefix_scratch.capacity()
-                    + self.window_append.capacity())
+                    + self.prefix_scratch.capacity())
                     * 8
                 + self.envelope_values.capacity() * std::mem::size_of::<Wide>()
                 + self.rolling_windows.capacity() * std::mem::size_of::<MonoWindow>()
@@ -499,54 +521,32 @@ impl InfiniteResampler {
             &mut self.rolling_windows[channel].head,
         );
         let full_length = 2 * self.end + BLOCK;
-        let stored_length = if self.mirrored_windows {
-            length * 2
-        } else {
-            length
-        };
         let shift = previous
             .and_then(|previous| origin.checked_sub(previous))
             .and_then(|distance| usize::try_from(distance).ok())
             .filter(|&shift| {
-                length == full_length
-                    && self.window.len() == stored_length
+                self.window.len() == self.window_head + full_length
                     && shift > 0
-                    && shift < length
+                    && shift < full_length
+                    && full_length - shift <= length
             });
         if let Some(shift) = shift {
-            if self.mirrored_windows {
-                // Gather only newly admitted frames using the original endpoint
-                // splitter. Keep both physical copies identical across wrap.
-                let mut ring = std::mem::take(&mut self.window);
-                self.window = std::mem::take(&mut self.window_append);
-                self.fill_window(origin + (length - shift) as i128, shift, channel);
-                let head = self.window_head;
-                let first = shift.min(full_length - head);
-                let rest = shift - first;
-                ring[head..head + first].copy_from_slice(&self.window[..first]);
-                ring[head + full_length..head + full_length + first]
-                    .copy_from_slice(&self.window[..first]);
-                if rest != 0 {
-                    ring[..rest].copy_from_slice(&self.window[first..]);
-                    ring[full_length..full_length + rest].copy_from_slice(&self.window[first..]);
-                }
-                self.window_append = std::mem::replace(&mut self.window, ring);
-                self.window_head = (head + shift) % full_length;
+            let overlap = full_length - shift;
+            let append = length - overlap;
+            if self.window.capacity() - self.window.len() >= append {
+                self.window_head += shift;
             } else {
-                self.window.copy_within(shift.., 0);
-                self.window.truncate(length - shift);
-                self.append_window(origin + (length - shift) as i128, shift, channel);
+                self.window.copy_within(self.window_head + shift.., 0);
+                self.window.truncate(overlap);
                 self.window_head = 0;
             }
+            self.append_window(origin + overlap as i128, append, channel);
             #[cfg(test)]
             {
                 self.rolling_reuses += 1;
             }
         } else {
             self.fill_window(origin, length, channel);
-            if self.mirrored_windows {
-                self.window.extend_from_within(..length);
-            }
             self.window_head = 0;
             #[cfg(test)]
             {
@@ -568,45 +568,61 @@ impl InfiniteResampler {
 
     fn endpoints(&mut self, eos: bool) {
         if self.startup == Startup::Zero {
-            self.past_ready = true;
             return;
         }
-        if !self.past_ready {
-            let count = self.input_frames.min(startup::FRAMES as u64) as usize;
-            let prefix: Vec<_> = self
-                .samples
-                .iter()
-                .take(count * self.channels)
-                .copied()
-                .collect();
-            let reversed: Vec<_> = prefix
-                .chunks_exact(self.channels)
-                .rev()
-                .flatten()
-                .copied()
-                .collect();
-            let forecast = startup::extend(&reversed, self.channels, self.end);
-            self.past.extend(
-                forecast
-                    .chunks_exact(self.channels)
-                    .rev()
-                    .flatten()
-                    .copied(),
-            );
-            self.past_ready = true;
+        let count = self.input_frames.min(startup::FRAMES as u64) as usize;
+        if self.past_channels != self.channels && (eos || count == startup::FRAMES) {
+            // Once the first observed prefix is complete, no later samples
+            // can alter the backward fit. Spread channels over the existing
+            // lookahead so the first emitted block does not fit them all.
+            let target = if eos || self.input_frames >= self.lookahead as u64 {
+                self.channels
+            } else {
+                (self.input_frames as usize * self.channels).div_ceil(self.lookahead)
+            };
+            if self.past_channels < target {
+                let mut predictor = startup::EndpointPredictor::default();
+                self.past.resize(self.end * self.channels, 0.);
+                for channel in self.past_channels..target {
+                    let observed = self
+                        .samples
+                        .range(channel..count * self.channels)
+                        .step_by(self.channels)
+                        .rev()
+                        .copied();
+                    predictor.extend_channel(
+                        observed,
+                        &mut self.past[channel..],
+                        self.channels,
+                        true,
+                    );
+                }
+                self.past_channels = target;
+            }
         }
         if eos && self.future.is_empty() {
-            let count = self.input_frames.min(startup::FRAMES as u64) as usize;
-            let mut suffix: Vec<_> = self
-                .samples
-                .iter()
-                .rev()
-                .take(count * self.channels)
-                .copied()
-                .collect();
-            suffix.reverse();
-            self.future
-                .extend(startup::extend(&suffix, self.channels, self.end + 1));
+            // Ordinary streams have exhausted their negative-time support
+            // before EOS, so the same reservation can hold the future tail.
+            if self.next_block >= self.end as u64 && self.future.capacity() < self.past.capacity() {
+                self.past.clear();
+                std::mem::swap(&mut self.past, &mut self.future);
+            }
+            self.future.resize((self.end + 1) * self.channels, 0.);
+            let start = self.samples.len() - count * self.channels;
+            let mut predictor = startup::EndpointPredictor::default();
+            for channel in 0..self.channels {
+                let observed = self
+                    .samples
+                    .range(start + channel..)
+                    .step_by(self.channels)
+                    .copied();
+                predictor.extend_channel(
+                    observed,
+                    &mut self.future[channel..],
+                    self.channels,
+                    false,
+                );
+            }
         }
     }
 
@@ -618,7 +634,7 @@ impl InfiniteResampler {
         u64::try_from(target).map_err(|_| Error::SizeOverflow)
     }
 
-    fn block(&mut self, stop: u64, output: &mut Vec<f64>) {
+    fn block<T: PcmSample>(&mut self, stop: u64, output: &mut Vec<T>) {
         let start = self.next_block;
         let count = (stop - start) as usize;
         let first = self.output_frames;
@@ -627,13 +643,19 @@ impl InfiniteResampler {
         // Merge directly into this block's caller-owned interleaved output.
         // Each cell is assigned once; no intermediate Wide output buffer is needed.
         let output_start = output.len();
-        output.resize(output_start + outputs * self.channels, 0.);
+        output.resize(output_start + outputs * self.channels, T::default());
         let origin = i128::from(start) - self.end as i128;
         let length = count + 2 * self.end;
         // Reuse each mono overlap; deinterleave only the new input suffix.
         // Constructor-bounded designs outside the cache cap retain bulk copies.
         let stereo_windows = self.channels == 2 && !self.rolling_windows.is_empty();
-        let stereo = stereo_windows && self.prefix.as_ref().unwrap().stereo_cache_eligible();
+        let prefix = self.prefix.as_ref().unwrap();
+        let direct_stereo = if stereo_windows {
+            prefix.direct_kernel()
+        } else {
+            None
+        };
+        let stereo = stereo_windows && (direct_stereo.is_some() || prefix.stereo_cache_eligible());
         if stereo_windows {
             for ch in 0..2 {
                 self.prepare_window(origin, length, ch);
@@ -645,14 +667,26 @@ impl InfiniteResampler {
             });
             if stereo {
                 self.prefix_values.resize(outputs * 2, 0.);
-                self.prefix.as_ref().unwrap().output_cached_stereo(
-                    &mut self.prefix_channels,
-                    first,
-                    &mut self.prefix_values,
-                    windows,
-                    origin,
-                    &mut self.prefix_scratch,
-                );
+                let prefix = self.prefix.as_ref().unwrap();
+                if let Some(kernel) = direct_stereo {
+                    prefix.output_direct(
+                        kernel,
+                        first,
+                        &mut self.prefix_values,
+                        windows,
+                        origin,
+                        &mut self.prefix_scratch,
+                    );
+                } else {
+                    prefix.output_cached_stereo(
+                        &mut self.prefix_channels,
+                        first,
+                        &mut self.prefix_values,
+                        windows,
+                        origin,
+                        &mut self.prefix_scratch,
+                    );
+                }
             }
             self.envelope_values.resize(outputs * 2, Wide::from(0.));
             self.envelope
@@ -698,29 +732,37 @@ impl InfiniteResampler {
             for i in 0..outputs {
                 let prefix_index = if stereo { i * 2 + ch } else { i };
                 let envelope_index = if stereo_windows { i * 2 + ch } else { i };
-                output[output_start + i * self.channels + ch] = (self.envelope_values
-                    [envelope_index]
-                    + Wide::from(self.prefix_values[prefix_index]))
-                .value();
+                output[output_start + i * self.channels + ch] = T::from_f64(
+                    (self.envelope_values[envelope_index]
+                        + Wide::from(self.prefix_values[prefix_index]))
+                    .value(),
+                );
             }
             self.release_window(ch);
         }
         self.output_frames = last;
         self.next_block = stop;
-        let keep = stop.saturating_sub(self.end as u64);
+        let keep = if self.rolling_windows.is_empty() {
+            stop.saturating_sub(self.end as u64)
+        } else {
+            // The per-channel windows retain real samples up to stop + end.
+            // Keep the trailing predictor input even if the next call is EOS.
+            stop.saturating_add(self.end as u64)
+                .min(self.input_frames.saturating_sub(startup::FRAMES as u64))
+        };
         let drop = keep.saturating_sub(self.sample_start) as usize * self.channels;
         self.samples.drain(..drop);
         self.sample_start = keep;
     }
 
-    fn drain_ready(&mut self, eos: bool, output: &mut Vec<f64>) {
+    fn drain_ready<T: PcmSample>(&mut self, eos: bool, output: &mut Vec<T>) {
         if self.input_frames == 0 {
             return;
         }
+        self.endpoints(eos);
         if !eos && self.input_frames < (self.lookahead + BLOCK) as u64 {
             return;
         }
-        self.endpoints(eos);
         while self.next_block < self.input_frames {
             let stop = self
                 .next_block
@@ -757,13 +799,22 @@ impl InfiniteResampler {
         if self.bypass {
             return self.core.process_f64_into(input, eos, output);
         }
+        self.process_into(input, eos, output)
+    }
+
+    fn process_into<T: PcmSample>(
+        &mut self,
+        input: &[T],
+        eos: bool,
+        output: &mut Vec<T>,
+    ) -> Result<(), Error> {
         if !input.len().is_multiple_of(self.channels) {
             return Err(Error::IncompleteFrame);
         }
         if self.finished && (!input.is_empty() || !eos) {
             return Err(Error::StreamFinished);
         }
-        if input.iter().any(|x| !x.is_finite()) {
+        if input.iter().any(|&x| !x.into().is_finite()) {
             return Err(Error::NonFiniteInput);
         }
         if self.finished {
@@ -776,27 +827,28 @@ impl InfiniteResampler {
             .checked_add(frames)
             .ok_or(Error::SizeOverflow)?;
         let target = self.target(total)?;
-        let ready = if eos {
-            target
-        } else {
-            let stop = total.saturating_sub(self.lookahead as u64) / BLOCK as u64 * BLOCK as u64;
-            self.target(stop)?
-        };
+        let stop = total.saturating_sub(self.lookahead as u64) / BLOCK as u64 * BLOCK as u64;
+        let ready = if eos { target } else { self.target(stop)? };
         let emitted = as_usize(u128::from(ready - self.output_frames))?;
         let count = sample_count(emitted, self.channels, MAX_AUDIO_SAMPLES)?;
-        output.clear();
         output
-            .try_reserve_exact(count)
+            .try_reserve_exact(count.saturating_sub(output.len()))
             .map_err(|_| Error::SizeOverflow)?;
-        // Historical constructor admission bounds and the final
-        // EOS suffix. Non-finite/call-output failures are therefore atomic even
-        // when the caller supplied more input than the retained ring can hold.
+        if eos && total != 0 && stop < self.end as u64 && self.startup == Startup::Predict {
+            // Both endpoints are live on a short stream. Reserve the second
+            // one before ingesting samples so an allocation failure is retryable.
+            self.future
+                .try_reserve_exact((self.end + 1) * self.channels)
+                .map_err(|_| Error::SizeOverflow)?;
+        }
+        output.clear();
+        // Constructor admission bounds cover every retained chunk and EOS suffix.
         let chunk_samples = BLOCK * self.channels;
         for chunk in input.chunks(chunk_samples) {
             // The original full-rate core is a constructor/metadata reference
             // only. The material core now runs in the coarse complex branch.
             debug_assert!(self.samples.len() + chunk.len() <= self.samples.capacity());
-            self.samples.extend(chunk.iter().copied());
+            self.samples.extend(chunk.iter().copied().map(Into::into));
             self.input_frames += (chunk.len() / self.channels) as u64;
             self.drain_ready(false, output);
         }
@@ -815,6 +867,11 @@ impl InfiniteResampler {
         if input.len() > MAX_AUDIO_SAMPLES {
             return Err(Error::ResourceLimit);
         }
+        if !self.bypass {
+            let mut output = Vec::new();
+            self.process_into(input, eos, &mut output)?;
+            return Ok(output);
+        }
         let mut promoted = reserved(input.len())?;
         promoted.extend(input.iter().map(|&value| f64::from(value)));
         Ok(self
@@ -826,11 +883,11 @@ impl InfiniteResampler {
 }
 
 #[cfg(test)]
-#[path = "mirrored_window_tests.rs"]
-mod mirrored_window_tests;
-#[cfg(test)]
 #[path = "rolling_window_tests.rs"]
 mod rolling_window_tests;
+#[cfg(test)]
+#[path = "sliding_window_tests.rs"]
+mod sliding_window_tests;
 
 #[cfg(test)]
 mod overwritten_scratch_tests {
